@@ -61,7 +61,7 @@ func TestPluginServer(t *testing.T) {
 		return count
 	}
 
-	svr := httptest.NewUnstartedServer(Handler(mods, logger, nil, 0))
+	svr := httptest.NewUnstartedServer(Handler(mods, logger, nil, nil))
 	defer svr.Close()
 
 	// Match Exec's hardcoded default.
@@ -158,7 +158,7 @@ func TestPluginServerLookup(t *testing.T) {
 	client, err := k8s.NewClientFromKubeConfig(home.Kubeconfig)
 	require.NoError(t, err)
 
-	svr := httptest.NewUnstartedServer(Handler(mods, logger, client, 0))
+	svr := httptest.NewUnstartedServer(Handler(mods, logger, client, nil))
 	defer svr.Close()
 
 	listener, err := net.Listen("tcp", ":3666")
@@ -272,7 +272,7 @@ func TestCodeSigning(t *testing.T) {
 
 	mods := newModuleCache(t, "./test_output", nil, xcrypto.PublicKeySet{fingerprint: pub})
 
-	svr := httptest.NewUnstartedServer(Handler(mods, logger, nil, 0))
+	svr := httptest.NewUnstartedServer(Handler(mods, logger, nil, nil))
 	defer svr.Close()
 
 	// Match Exec's hardcoded default.
@@ -305,7 +305,7 @@ func newModuleCache(t *testing.T, fsRoot string, globs internal.Globs, keys xcry
 }
 
 func TestExecConcurrencyLimit(t *testing.T) {
-	handler := Handler(newModuleCache(t, t.TempDir(), nil, nil), slog.New(slog.DiscardHandler), nil, 1)
+	handler := Handler(newModuleCache(t, t.TempDir(), nil, nil), slog.New(slog.DiscardHandler), nil, NewLimiter(1))
 
 	// The first request holds the only slot while its body is still being read.
 	body, writer := io.Pipe()

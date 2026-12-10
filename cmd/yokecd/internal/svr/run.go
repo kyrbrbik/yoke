@@ -84,23 +84,9 @@ func Run(ctx context.Context, cfg Config) (err error) {
 		"addr", addr,
 	)
 
-	restCfg, err := func() (*rest.Config, error) {
-		restcfg, err := rest.InClusterConfig()
-		if err != nil {
-			if !errors.Is(err, rest.ErrNotInCluster) {
-				return nil, fmt.Errorf("failed to load kubernetes in-cluster config: %w", err)
-			}
-			restcfg, err = clientcmd.BuildConfigFromFlags("", home.Kubeconfig)
-		}
-		return restcfg, err
-	}()
+	client, err := NewClient()
 	if err != nil {
-		return fmt.Errorf("failed to get kubernetes config: %w", err)
-	}
-
-	client, err := k8s.NewClient(restCfg, "")
-	if err != nil {
-		return fmt.Errorf("failed to create kubernetes client: %w", err)
+		return err
 	}
 
 	mods, err := cache.NewModuleCache(cfg.CacheFS, cfg.ModuleAllowList, cfg.ModuleVerificationKeys, cfg.CacheLimits)
@@ -114,7 +100,7 @@ func Run(ctx context.Context, cfg Config) (err error) {
 
 	svr := http.Server{
 		Addr:    addr,
-		Handler: Handler(mods, logger, client, cfg.MaxConcurrency),
+		Handler: Handler(mods, logger, client, NewLimiter(cfg.MaxConcurrency)),
 	}
 
 	serverErr := make(chan error, 1)
@@ -141,6 +127,25 @@ func Run(ctx context.Context, cfg Config) (err error) {
 	return svr.Shutdown(ctx)
 }
 
+// NewClient uses the in-cluster config, falling back to the local kubeconfig.
+func NewClient() (*k8s.Client, error) {
+	restCfg, err := rest.InClusterConfig()
+	if err != nil {
+		if !errors.Is(err, rest.ErrNotInCluster) {
+			return nil, fmt.Errorf("failed to load kubernetes in-cluster config: %w", err)
+		}
+		if restCfg, err = clientcmd.BuildConfigFromFlags("", home.Kubeconfig); err != nil {
+			return nil, fmt.Errorf("failed to get kubernetes config: %w", err)
+		}
+	}
+
+	client, err := k8s.NewClient(restCfg, "")
+	if err != nil {
+		return nil, fmt.Errorf("failed to create kubernetes client: %w", err)
+	}
+	return client, nil
+}
+
 type ExecuteReq struct {
 	Source        []byte
 	ClusterAccess yoke.ClusterAccessParams
@@ -162,8 +167,32 @@ type ExecResponse struct {
 	Stderr string
 }
 
-// Handler serves module executions. maxConcurrency bounds in-flight executions; zero or less means unlimited.
-func Handler(mods *cache.ModuleCache, logger *slog.Logger, client *k8s.Client, maxConcurrency int) http.Handler {
+// Limiter bounds concurrent flight evaluations. A nil Limiter is unlimited.
+type Limiter chan struct{}
+
+// NewLimiter returns a Limiter allowing n concurrent evaluations; n <= 0 means unlimited.
+func NewLimiter(n int) Limiter {
+	if n <= 0 {
+		return nil
+	}
+	return make(Limiter, n)
+}
+
+// Acquire blocks until a slot is free or ctx ends. The returned release must be called exactly once.
+func (l Limiter) Acquire(ctx context.Context) (release func(), err error) {
+	if l == nil {
+		return func() {}, nil
+	}
+	select {
+	case l <- struct{}{}:
+		return func() { <-l }, nil
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	}
+}
+
+// Handler serves module executions. limiter bounds in-flight executions and may be shared with other entrypoints.
+func Handler(mods *cache.ModuleCache, logger *slog.Logger, client *k8s.Client, limiter Limiter) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /memstats", xhttp.MemStatHandler)
@@ -171,21 +200,13 @@ func Handler(mods *cache.ModuleCache, logger *slog.Logger, client *k8s.Client, m
 	// Host functions carry no per-request state (cluster access is read from the context), so build them once.
 	hostFuncs := host.BuildFunctionMap(client)
 
-	var sem chan struct{}
-	if maxConcurrency > 0 {
-		sem = make(chan struct{}, maxConcurrency)
-	}
-
 	mux.HandleFunc("POST /exec", func(w http.ResponseWriter, r *http.Request) {
-		if sem != nil {
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-r.Context().Done():
-				http.Error(w, context.Cause(r.Context()).Error(), http.StatusServiceUnavailable)
-				return
-			}
+		release, err := limiter.Acquire(r.Context())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
 		}
+		defer release()
 
 		var ex ExecuteReq
 		if err := json.NewDecoder(r.Body).Decode(&ex); err != nil {
