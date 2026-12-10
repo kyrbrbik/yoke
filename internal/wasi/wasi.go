@@ -143,7 +143,10 @@ func Execute(ctx context.Context, params ExecParams) (output []byte, err error) 
 }
 
 type CompileParams struct {
-	Wasm            []byte
+	Wasm []byte
+	// CompilationCache is a shared compilation cache. It takes precedence over CacheDir and is never closed by the Module.
+	CompilationCache wazero.CompilationCache
+	// CacheDir creates a compilation cache owned (and closed) by the compiled Module when CompilationCache is not set.
 	CacheDir        string
 	MaxMemoryMib    uint32
 	HostFunctionMap map[string]any
@@ -152,6 +155,7 @@ type CompileParams struct {
 type Module struct {
 	wazero.CompiledModule
 	wazero.Runtime
+	ownedCache   wazero.CompilationCache
 	maxMemoryMib uint32
 	sha1         string
 	sha256       string
@@ -184,6 +188,12 @@ func (mod Module) Close(ctx context.Context) error {
 			}
 			return mod.Runtime.Close(ctx)
 		}(),
+		func() error {
+			if mod.ownedCache == nil {
+				return nil
+			}
+			return mod.ownedCache.Close(ctx)
+		}(),
 	)
 }
 
@@ -203,15 +213,24 @@ func Compile(ctx context.Context, params CompileParams) (Module, error) {
 		cfg = cfg.WithMemoryLimitPages(min(mibPages*params.MaxMemoryMib, maxPages))
 	}
 
-	if params.CacheDir != "" {
+	var ownedCache wazero.CompilationCache
+	switch {
+	case params.CompilationCache != nil:
+		cfg = cfg.WithCompilationCache(params.CompilationCache)
+	case params.CacheDir != "":
 		cache, err := wazero.NewCompilationCacheWithDir(params.CacheDir)
 		if err != nil {
 			return Module{}, fmt.Errorf("failed to instantiate compilation cache: %w", err)
 		}
+		ownedCache = cache
 		cfg = cfg.WithCompilationCache(cache)
 	}
 
 	runtime := wazero.NewRuntimeWithConfig(ctx, cfg)
+
+	closeOnErr := func(err error) (Module, error) {
+		return Module{}, xerr.Join(err, Module{Runtime: runtime, ownedCache: ownedCache}.Close(ctx))
+	}
 
 	hostModule := runtime.NewHostModuleBuilder("host")
 
@@ -220,18 +239,19 @@ func Compile(ctx context.Context, params CompileParams) (Module, error) {
 	}
 
 	if _, err := hostModule.Instantiate(ctx); err != nil {
-		return Module{}, fmt.Errorf("failed to instantiate host module: %w", err)
+		return closeOnErr(fmt.Errorf("failed to instantiate host module: %w", err))
 	}
 
 	wasi_snapshot_preview1.MustInstantiate(ctx, runtime)
 
 	mod, err := runtime.CompileModule(ctx, params.Wasm)
 	if err != nil {
-		return Module{}, err
+		return closeOnErr(err)
 	}
 
 	return Module{
 		Runtime:        runtime,
+		ownedCache:     ownedCache,
 		CompiledModule: mod,
 		maxMemoryMib:   params.MaxMemoryMib,
 		sha1:           internal.SHA1HexString(params.Wasm),

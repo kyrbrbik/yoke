@@ -11,11 +11,12 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/davidmdm/conf"
+	"github.com/davidmdm/x/xerr"
 
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -33,12 +34,17 @@ import (
 
 type Config struct {
 	CacheFS                string
+	CacheLimits            cache.Limits
+	MaxConcurrency         int
 	ModuleAllowList        internal.Globs
 	ModuleVerificationKeys xcrypto.PublicKeySet
 }
 
 func ConfigFromEnv() (cfg Config) {
 	conf.Environ.Var(&cfg.CacheFS, "YOKECD_CACHE_FS", conf.Default(os.TempDir()))
+	conf.Environ.Var(&cfg.CacheLimits.MaxEntries, "YOKECD_CACHE_MAX_MODULES", conf.Default(8))
+	conf.Environ.Var(&cfg.CacheLimits.TTL, "YOKECD_CACHE_TTL")
+	conf.Environ.Var(&cfg.MaxConcurrency, "YOKECD_MAX_CONCURRENCY", conf.Default(max(runtime.GOMAXPROCS(0), 4)))
 	conf.Environ.Var(&cfg.ModuleAllowList, "MODULE_ALLOW_LIST")
 
 	var verificationKeyPath string
@@ -72,6 +78,9 @@ func Run(ctx context.Context, cfg Config) (err error) {
 	logger.Info(
 		"debug config",
 		"cacheFS", cfg.CacheFS,
+		"cacheMaxModules", cfg.CacheLimits.MaxEntries,
+		"cacheTTL", cfg.CacheLimits.TTL.String(),
+		"maxConcurrency", cfg.MaxConcurrency,
 		"addr", addr,
 	)
 
@@ -94,11 +103,18 @@ func Run(ctx context.Context, cfg Config) (err error) {
 		return fmt.Errorf("failed to create kubernetes client: %w", err)
 	}
 
-	mods := cache.NewModuleCache(cfg.CacheFS, cfg.ModuleAllowList, cfg.ModuleVerificationKeys)
+	mods, err := cache.NewModuleCache(cfg.CacheFS, cfg.ModuleAllowList, cfg.ModuleVerificationKeys, cfg.CacheLimits)
+	if err != nil {
+		return fmt.Errorf("failed to create module cache: %w", err)
+	}
+	// Close after the server has shut down so no in-flight execution loses its module.
+	defer func() {
+		err = xerr.Join(err, mods.Close(context.Background()))
+	}()
 
 	svr := http.Server{
 		Addr:    addr,
-		Handler: Handler(mods, logger, client),
+		Handler: Handler(mods, logger, client, cfg.MaxConcurrency),
 	}
 
 	serverErr := make(chan error, 1)
@@ -125,12 +141,6 @@ func Run(ctx context.Context, cfg Config) (err error) {
 	return svr.Shutdown(ctx)
 }
 
-type Mod struct {
-	sync.RWMutex
-	Deadline time.Time
-	Instance *wasi.Module
-}
-
 type ExecuteReq struct {
 	Source        []byte
 	ClusterAccess yoke.ClusterAccessParams
@@ -152,59 +162,43 @@ type ExecResponse struct {
 	Stderr string
 }
 
-func Handler(mods *cache.ModuleCache, logger *slog.Logger, client *k8s.Client) http.Handler {
+// Handler serves module executions. maxConcurrency bounds in-flight executions; zero or less means unlimited.
+func Handler(mods *cache.ModuleCache, logger *slog.Logger, client *k8s.Client, maxConcurrency int) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /memstats", xhttp.MemStatHandler)
 
+	// Host functions carry no per-request state (cluster access is read from the context), so build them once.
+	hostFuncs := host.BuildFunctionMap(client)
+
+	var sem chan struct{}
+	if maxConcurrency > 0 {
+		sem = make(chan struct{}, maxConcurrency)
+	}
+
 	mux.HandleFunc("POST /exec", func(w http.ResponseWriter, r *http.Request) {
+		if sem != nil {
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-r.Context().Done():
+				http.Error(w, context.Cause(r.Context()).Error(), http.StatusServiceUnavailable)
+				return
+			}
+		}
+
 		var ex ExecuteReq
 		if err := json.NewDecoder(r.Body).Decode(&ex); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 
-		mod, err := func() (*wasi.Module, error) {
-			attrs := cache.ModuleAttrs{
-				MaxMemoryMib:    ex.MaxMemoryMib,
-				HostFunctionMap: host.BuildFunctionMap(client),
-			}
-			if len(ex.Source) > 0 {
-				return mods.FromSource(r.Context(), ex.Source, attrs)
-			}
-			return mods.FromURL(
-				r.Context(),
-				cache.FromURLParams{
-					URL:      ex.Path,
-					Checksum: cmp.Or(ex.Checksum, internal.ChecksumFromPath(ex.Path)),
-					Insecure: ex.Insecure,
-					Attrs:    attrs,
-				},
-			)
-		}()
+		output, err := Eval(r.Context(), mods, client, hostFuncs, ex)
 		if err != nil {
 			if cache.IsDisallowedModuleError(err) {
 				http.Error(w, err.Error(), http.StatusForbidden)
 				return
 			}
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-
-		output, err := yoke.EvalFlight(r.Context(), yoke.EvalParams{
-			Client:        client,
-			ClusterAccess: ex.ClusterAccess,
-			Release:       ex.Release,
-			Namespace:     ex.Namespace,
-			Flight: yoke.FlightParams{
-				Module:  yoke.Module{Instance: mod},
-				Args:    ex.Args,
-				Env:     ex.Env,
-				Input:   strings.NewReader(ex.Input),
-				Timeout: ex.Timeout,
-			},
-		})
-		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -225,6 +219,48 @@ func Handler(mods *cache.ModuleCache, logger *slog.Logger, client *k8s.Client) h
 	handler = xhttp.WithRecover(handler)
 
 	return handler
+}
+
+// Eval loads the requested module from the cache and evaluates the flight.
+// Errors for modules rejected by the allow list satisfy cache.IsDisallowedModuleError.
+func Eval(ctx context.Context, mods *cache.ModuleCache, client *k8s.Client, hostFuncs map[string]any, ex ExecuteReq) ([]byte, error) {
+	attrs := cache.ModuleAttrs{
+		MaxMemoryMib:    ex.MaxMemoryMib,
+		HostFunctionMap: hostFuncs,
+	}
+
+	mod, release, err := func() (*wasi.Module, func(), error) {
+		if len(ex.Source) > 0 {
+			return mods.FromSource(ctx, ex.Source, attrs)
+		}
+		return mods.FromURL(
+			ctx,
+			cache.FromURLParams{
+				URL:      ex.Path,
+				Checksum: cmp.Or(ex.Checksum, internal.ChecksumFromPath(ex.Path)),
+				Insecure: ex.Insecure,
+				Attrs:    attrs,
+			},
+		)
+	}()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	return yoke.EvalFlight(ctx, yoke.EvalParams{
+		Client:        client,
+		ClusterAccess: ex.ClusterAccess,
+		Release:       ex.Release,
+		Namespace:     ex.Namespace,
+		Flight: yoke.FlightParams{
+			Module:  yoke.Module{Instance: mod},
+			Args:    ex.Args,
+			Env:     ex.Env,
+			Input:   strings.NewReader(ex.Input),
+			Timeout: ex.Timeout,
+		},
+	})
 }
 
 func Exec(ctx context.Context, ex ExecuteReq) (json.RawMessage, error) {

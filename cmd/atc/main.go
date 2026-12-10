@@ -102,7 +102,14 @@ func run() (err error) {
 		ctx = internalk8s.WithCustomReadiness(ctx, readiness)
 	}
 
-	moduleCache := cache.NewModuleCache(cfg.CacheFS, cfg.ModuleAllowList, cfg.ModuleVerificationKeys)
+	moduleCache, err := cache.NewModuleCache(cfg.CacheFS, cfg.ModuleAllowList, cfg.ModuleVerificationKeys, cfg.CacheLimits)
+	if err != nil {
+		return fmt.Errorf("failed to create module cache: %w", err)
+	}
+	defer func() {
+		err = xerr.Join(err, moduleCache.Close(context.Background()))
+	}()
+
 	eventDispatcher := new(atc.EventDispatcher)
 	flightStates := &xsync.Map[string, atc.InstanceState]{}
 

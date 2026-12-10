@@ -144,7 +144,7 @@ func flightReconciler(modules *cache.ModuleCache, clusterScope bool) ctrl.Funcs 
 
 		setReadyCondition(metav1.ConditionFalse, "InProgress", "fetching flight wasm module")
 
-		mod, err := modules.FromURL(
+		mod, release, err := modules.FromURL(
 			ctx,
 			cache.FromURLParams{
 				URL:      flight.Spec.WasmURL,
@@ -159,6 +159,7 @@ func flightReconciler(modules *cache.ModuleCache, clusterScope bool) ctrl.Funcs 
 		if err != nil {
 			return ctrl.Result{}, fmt.Errorf("failed to get wasm module: %w", err)
 		}
+		defer release()
 
 		takeoffParams := yoke.TakeoffParams{
 			ForceConflicts: true,

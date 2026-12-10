@@ -146,10 +146,6 @@ func run() error {
 		},
 	}
 
-	if len(cfg.ModuleAllowList) > 0 {
-		plugin.Env = append(plugin.Env, corev1.EnvVar{Name: "MODULE_ALLOW_LIST", Value: strings.Join(cfg.ModuleAllowList, ",")})
-	}
-
 	cacheFS := cmp.Or(cfg.YokeCDServer.CacheFS, "/tmp")
 
 	server := corev1.Container{
@@ -180,6 +176,11 @@ func run() error {
 				MountPath: cacheFS,
 			},
 		},
+	}
+
+	// The allow list is enforced by the server, which loads modules; the plugin only forwards requests.
+	if len(cfg.ModuleAllowList) > 0 {
+		server.Env = append(server.Env, corev1.EnvVar{Name: "MODULE_ALLOW_LIST", Value: strings.Join(cfg.ModuleAllowList, ",")})
 	}
 
 	volumes := []corev1.Volume{

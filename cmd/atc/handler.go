@@ -68,7 +68,7 @@ func Handler(params HandlerParams) http.Handler {
 			return
 		}
 
-		converter, err := params.Cache.FromURL(
+		converter, release, err := params.Cache.FromURL(
 			r.Context(),
 			cache.FromURLParams{
 				URL:      airway.Spec.WasmURLs.Converter,
@@ -81,6 +81,7 @@ func Handler(params HandlerParams) http.Handler {
 			http.Error(w, fmt.Sprintf("failed to get converter module from cache: %v", err), http.StatusInternalServerError)
 			return
 		}
+		defer release()
 
 		data, err := io.ReadAll(r.Body)
 		if err != nil {
@@ -331,7 +332,7 @@ func Handler(params HandlerParams) http.Handler {
 			}
 			takeoffParams.Flight.Path = overrideURL
 		} else {
-			flightMod, err := params.Cache.FromURL(
+			flightMod, release, err := params.Cache.FromURL(
 				r.Context(),
 				cache.FromURLParams{
 					URL:      airway.Spec.WasmURLs.Flight,
@@ -347,6 +348,7 @@ func Handler(params HandlerParams) http.Handler {
 				http.Error(w, fmt.Sprintf("failed to get flight module from cache: %v", err), http.StatusNotFound)
 				return
 			}
+			defer release()
 			takeoffParams.Flight.Module = yoke.Module{
 				Instance: flightMod,
 				SourceMetadata: internal.Source{
@@ -662,7 +664,7 @@ func Handler(params HandlerParams) http.Handler {
 		}
 		review.Request = nil
 
-		if _, err := params.Cache.FromURL(r.Context(), cache.FromURLParams{
+		_, release, err := params.Cache.FromURL(r.Context(), cache.FromURLParams{
 			URL:      airway.Spec.WasmURLs.Flight,
 			Checksum: airway.Spec.WasmURLs.FlightChecksum,
 			Insecure: airway.Spec.Insecure,
@@ -670,7 +672,8 @@ func Handler(params HandlerParams) http.Handler {
 				MaxMemoryMib:    airway.Spec.MaxMemoryMib,
 				HostFunctionMap: host.BuildFunctionMap(params.Client),
 			},
-		}); err != nil {
+		})
+		if err != nil {
 			failReview(&review, metav1.Status{
 				Status:  metav1.StatusFailure,
 				Message: fmt.Sprintf("failed to validate flight url %q: %v", airway.Spec.WasmURLs.Flight, err),
@@ -678,13 +681,15 @@ func Handler(params HandlerParams) http.Handler {
 			})
 			return
 		}
+		release()
 
 		if converter := airway.Spec.WasmURLs.Converter; converter != "" {
-			if _, err := params.Cache.FromURL(r.Context(), cache.FromURLParams{
+			_, release, err := params.Cache.FromURL(r.Context(), cache.FromURLParams{
 				URL:      converter,
 				Checksum: airway.Spec.WasmURLs.ConverterChecksum,
 				Insecure: airway.Spec.Insecure,
-			}); err != nil {
+			})
+			if err != nil {
 				failReview(&review, metav1.Status{
 					Status:  metav1.StatusFailure,
 					Message: fmt.Sprintf("failed to validate converter url %q: %v", airway.Spec.WasmURLs.Flight, err),
@@ -692,6 +697,7 @@ func Handler(params HandlerParams) http.Handler {
 				})
 				return
 			}
+			release()
 		}
 
 		crd, err := internal.ToUnstructured(airway.CRD())
@@ -760,7 +766,7 @@ func Handler(params HandlerParams) http.Handler {
 			}
 		}()
 
-		mod, err := params.Cache.FromURL(
+		mod, release, err := params.Cache.FromURL(
 			r.Context(),
 			cache.FromURLParams{
 				URL:      flight.Spec.WasmURL,
@@ -792,6 +798,7 @@ func Handler(params HandlerParams) http.Handler {
 			)
 			return
 		}
+		defer release()
 
 		if err := commander.Takeoff(
 			internal.WithStdio(r.Context(), io.Discard, io.Discard, internal.Stdin(r.Context())),

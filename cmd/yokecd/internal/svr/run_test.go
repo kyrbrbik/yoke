@@ -12,7 +12,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -50,7 +52,7 @@ func TestPluginServer(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(io.MultiWriter(&stdout, t.Output()), nil))
 
 	globs := internal.Globs{"http://localhost*"}
-	mods := cache.NewModuleCache("./test_output", globs, nil)
+	mods := newModuleCache(t, "./test_output", globs, nil)
 
 	modCount := func() (count int) {
 		for range mods.All() {
@@ -59,7 +61,7 @@ func TestPluginServer(t *testing.T) {
 		return count
 	}
 
-	svr := httptest.NewUnstartedServer(Handler(mods, logger, nil))
+	svr := httptest.NewUnstartedServer(Handler(mods, logger, nil, 0))
 	defer svr.Close()
 
 	// Match Exec's hardcoded default.
@@ -151,12 +153,12 @@ func TestPluginServerLookup(t *testing.T) {
 	var stdout bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&stdout, nil))
 
-	mods := cache.NewModuleCache("./test_output", nil, nil)
+	mods := newModuleCache(t, "./test_output", nil, nil)
 
 	client, err := k8s.NewClientFromKubeConfig(home.Kubeconfig)
 	require.NoError(t, err)
 
-	svr := httptest.NewUnstartedServer(Handler(mods, logger, client))
+	svr := httptest.NewUnstartedServer(Handler(mods, logger, client, 0))
 	defer svr.Close()
 
 	listener, err := net.Listen("tcp", ":3666")
@@ -268,9 +270,9 @@ func TestCodeSigning(t *testing.T) {
 	require.NoError(t, os.RemoveAll("./test_output"))
 	require.NoError(t, os.Mkdir("./test_output", 0o755))
 
-	mods := cache.NewModuleCache("./test_output", nil, xcrypto.PublicKeySet{fingerprint: pub})
+	mods := newModuleCache(t, "./test_output", nil, xcrypto.PublicKeySet{fingerprint: pub})
 
-	svr := httptest.NewUnstartedServer(Handler(mods, logger, nil))
+	svr := httptest.NewUnstartedServer(Handler(mods, logger, nil, 0))
 	defer svr.Close()
 
 	// Match Exec's hardcoded default.
@@ -292,4 +294,49 @@ func TestCodeSigning(t *testing.T) {
 		Namespace: "bar",
 	})
 	require.NoError(t, err)
+}
+
+func newModuleCache(t *testing.T, fsRoot string, globs internal.Globs, keys xcrypto.PublicKeySet) *cache.ModuleCache {
+	t.Helper()
+	mods, err := cache.NewModuleCache(fsRoot, globs, keys, cache.Limits{MaxEntries: 8})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, mods.Close(context.Background())) })
+	return mods
+}
+
+func TestExecConcurrencyLimit(t *testing.T) {
+	handler := Handler(newModuleCache(t, t.TempDir(), nil, nil), slog.New(slog.DiscardHandler), nil, 1)
+
+	// The first request holds the only slot while its body is still being read.
+	body, writer := io.Pipe()
+	first := make(chan int, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest("POST", "/exec", body))
+		first <- rec.Code
+	}()
+
+	// Wait until the first request is blocked inside the handler holding the slot.
+	time.Sleep(50 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest("POST", "/exec", strings.NewReader("{")).WithContext(ctx))
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code, "second request must wait for a slot and give up when its context ends")
+
+	select {
+	case <-first:
+		t.Fatal("first request finished early")
+	default:
+	}
+
+	require.NoError(t, writer.CloseWithError(io.ErrUnexpectedEOF))
+	require.Equal(t, http.StatusBadRequest, <-first)
+
+	// The slot is released: the next request reaches body decoding.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest("POST", "/exec", strings.NewReader("{")))
+	require.Equal(t, http.StatusBadRequest, rec.Code)
 }
