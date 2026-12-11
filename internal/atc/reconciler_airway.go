@@ -184,7 +184,7 @@ func (atc atc) Reconcile(ctx context.Context, event ctrl.Event) (result ctrl.Res
 			if value.URL == "" {
 				continue
 			}
-			if _, err := atc.moduleCache.FromURL(
+			_, release, err := atc.moduleCache.FromURL(
 				ctx,
 				cache.FromURLParams{
 					URL:      value.URL,
@@ -195,9 +195,11 @@ func (atc atc) Reconcile(ctx context.Context, event ctrl.Event) (result ctrl.Res
 						HostFunctionMap: host.BuildFunctionMap(client),
 					},
 				},
-			); err != nil {
+			)
+			if err != nil {
 				return fmt.Errorf("failed to warm cache: %w", err)
 			}
+			release()
 
 			// Compiling a module creates a lot of heap usage that we don't need to hang onto
 			// and that Go is loathe to release for no reason. Given that compiling is rare, it

@@ -329,7 +329,7 @@ func (atc atc) InstanceReconciler(params InstanceReconcilerParams) ctrl.Funcs {
 			// It is not recommended to override in production. As so it is allowable that users don't version the overrideURL and that the content can change.
 			takeoffParams.Flight.Path = overrideURL
 		} else {
-			mod, err := atc.moduleCache.FromURL(
+			mod, release, err := atc.moduleCache.FromURL(
 				ctx,
 				cache.FromURLParams{
 					URL:      params.Airway.Spec.WasmURLs.Flight,
@@ -344,6 +344,7 @@ func (atc atc) InstanceReconciler(params InstanceReconcilerParams) ctrl.Funcs {
 			if err != nil {
 				return ctrl.Result{}, fmt.Errorf("failed to fetch flight module from cache: %w", err)
 			}
+			defer release()
 			takeoffParams.Flight.Module = yoke.Module{
 				Instance: mod,
 				SourceMetadata: yoke.ModuleSourcetadata{

@@ -8,6 +8,7 @@ import (
 
 	"github.com/yokecd/yoke/internal"
 	"github.com/yokecd/yoke/internal/atc"
+	"github.com/yokecd/yoke/internal/wasi/cache"
 	"github.com/yokecd/yoke/internal/xcrypto"
 )
 
@@ -19,7 +20,8 @@ type Config struct {
 	ModuleAllowList        internal.Globs
 	ModuleVerificationKeys xcrypto.PublicKeySet
 
-	CacheFS string
+	CacheFS     string
+	CacheLimits cache.Limits
 
 	Service atc.ServiceDef
 
@@ -53,6 +55,8 @@ func LoadConfig() (*Config, error) {
 	parser.Var(&cfg.Concurrency, "CONCURRENCY", conf.Default(runtime.GOMAXPROCS(0)))
 	parser.Var(&cfg.Verbose, "VERBOSE")
 	parser.Var(&cfg.CacheFS, "CACHE_FS", conf.Default(os.TempDir()))
+	parser.Var(&cfg.CacheLimits.MaxEntries, "CACHE_MAX_MODULES", conf.Default(32))
+	parser.Var(&cfg.CacheLimits.TTL, "CACHE_TTL")
 	parser.Var(&cfg.ModuleAllowList, "MODULE_ALLOW_LIST")
 	parser.Var(&cfg.DisableCustomReadiness, "DISABLE_CUSTOM_READINESS")
 	parser.Var(&cfg.DockerConfigSecretName, "DOCKER_CONFIG_SECRET_NAME")
