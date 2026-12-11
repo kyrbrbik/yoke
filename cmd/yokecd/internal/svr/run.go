@@ -13,6 +13,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/davidmdm/conf"
@@ -98,9 +99,17 @@ func Run(ctx context.Context, cfg Config) (err error) {
 		err = xerr.Join(err, mods.Close(context.Background()))
 	}()
 
+	// Tracks handlers so the module cache is only closed once none is running, even if Shutdown times out.
+	var inflight sync.WaitGroup
+	handler := Handler(mods, logger, client, NewLimiter(cfg.MaxConcurrency))
+
 	svr := http.Server{
-		Addr:    addr,
-		Handler: Handler(mods, logger, client, NewLimiter(cfg.MaxConcurrency)),
+		Addr: addr,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			inflight.Add(1)
+			defer inflight.Done()
+			handler.ServeHTTP(w, r)
+		}),
 	}
 
 	serverErr := make(chan error, 1)
@@ -124,7 +133,14 @@ func Run(ctx context.Context, cfg Config) (err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	return svr.Shutdown(ctx)
+	if err := svr.Shutdown(ctx); err != nil {
+		// Timed out: closing the connections cancels the remaining requests' contexts.
+		_ = svr.Close()
+		inflight.Wait()
+		return err
+	}
+	inflight.Wait()
+	return nil
 }
 
 // NewClient uses the in-cluster config, falling back to the local kubeconfig.

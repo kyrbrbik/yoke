@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/davidmdm/x/xerr"
-	"github.com/davidmdm/x/xsync"
 	"github.com/tetratelabs/wazero"
 
 	"github.com/yokecd/yoke/internal"
@@ -55,10 +54,13 @@ type ModuleCache struct {
 	mu      sync.Mutex
 	entries map[cacheKey]*entry
 	lru     *list.List     // front is most recently used
-	live    map[string]int // sha256 -> number of unclosed modules sharing that content in the compilation cache
+	live    map[string]int // sha256 -> number of unclosed (or compiling) modules sharing that content in the compilation cache
+	open    int            // entries created and not yet fully closed (leased ones included)
 	closed  bool
 
-	locks *xsync.Map[cacheKey, *sync.Mutex]
+	compilationClosed bool
+
+	pending map[cacheKey]chan struct{} // keys being compiled; closed once the compile finished
 
 	limits      Limits
 	compilation wazero.CompilationCache
@@ -73,7 +75,7 @@ func NewModuleCache(fsRoot string, globs internal.Globs, keys xcrypto.PublicKeyS
 		entries:   map[cacheKey]*entry{},
 		lru:       list.New(),
 		live:      map[string]int{},
-		locks:     new(xsync.Map[cacheKey, *sync.Mutex]),
+		pending:   map[cacheKey]chan struct{}{},
 		limits:    limits,
 		fsRoot:    fsRoot,
 		AllowList: globs,
@@ -113,7 +115,8 @@ func (cache *ModuleCache) All() iter.Seq[*wasi.Module] {
 }
 
 // Close evicts every module and closes the shared compilation cache.
-// Modules with outstanding leases are closed when their last lease is released.
+// Modules with outstanding leases stay usable and are closed when their last lease is released;
+// the compilation cache is closed once no entry is open and no compile is pending (closing it earlier breaks them in wazero).
 func (cache *ModuleCache) Close(ctx context.Context) error {
 	cache.mu.Lock()
 	cache.closed = true
@@ -123,16 +126,28 @@ func (cache *ModuleCache) Close(ctx context.Context) error {
 			toClose = append(toClose, e)
 		}
 	}
+	compilation := cache.compilationToCloseLocked()
 	cache.mu.Unlock()
 
 	var errs []error
 	for _, e := range toClose {
 		errs = append(errs, cache.closeEntry(ctx, e))
 	}
-	if cache.compilation != nil {
-		errs = append(errs, cache.compilation.Close(ctx))
+	if compilation != nil {
+		errs = append(errs, compilation.Close(ctx))
 	}
 	return xerr.Join(errs...)
+}
+
+// compilationToCloseLocked hands back the shared compilation cache exactly once, when the cache is closed
+// and nothing can use it any more: every lease is on an open entry, and an entry stays open until closeEntry has
+// finished closing it, so open == 0 also means no lease is outstanding and no module is mid-close. cache.mu must be held.
+func (cache *ModuleCache) compilationToCloseLocked() wazero.CompilationCache {
+	if !cache.closed || cache.open > 0 || len(cache.pending) > 0 || cache.compilation == nil || cache.compilationClosed {
+		return nil
+	}
+	cache.compilationClosed = true
+	return cache.compilation
 }
 
 func (cache *ModuleCache) FromSource(ctx context.Context, wasm []byte, attrs ModuleAttrs) (*wasi.Module, func(), error) {
@@ -197,14 +212,15 @@ func (cache *ModuleCache) FromURL(ctx context.Context, params FromURLParams) (*w
 	}
 
 	key := cacheKey{id: params.URL, maxMemoryMib: params.Attrs.MaxMemoryMib}
+	expected := cmp.Or(params.Checksum, internal.ChecksumFromPath(params.URL))
 
-	return cache.getOrCompile(ctx, key, params.Attrs, func() ([]byte, error) {
+	mod, release, err := cache.getOrCompile(ctx, key, params.Attrs, func() ([]byte, error) {
 		wasm, fromDisk, err := cache.loadWasm(ctx, params.URL, params.Insecure)
 		if err != nil {
 			return nil, fmt.Errorf("failed to load remote wasm: %w", err)
 		}
 
-		if expected := cmp.Or(params.Checksum, internal.ChecksumFromPath(params.URL)); expected != "" {
+		if expected != "" {
 			if actual := internal.SHA256HexString(wasm); actual != expected {
 				return nil, fmt.Errorf("failed to validate checksum for module: expected %q but got %q", expected, actual)
 			}
@@ -224,29 +240,73 @@ func (cache *ModuleCache) FromURL(ctx context.Context, params FromURLParams) (*w
 
 		return wasm, nil
 	})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// The cache key does not include the checksum: a module cached for this URL must still match the one requested.
+	if actual := mod.SHA256Checksum(); expected != "" && actual != expected {
+		release()
+		return nil, nil, fmt.Errorf("failed to validate checksum for module: expected %q but got %q", expected, actual)
+	}
+
+	return mod, release, nil
 }
 
+// getOrCompile returns the cached module for key with a lease, compiling it at most once at a time per key.
 func (cache *ModuleCache) getOrCompile(ctx context.Context, key cacheKey, attrs ModuleAttrs, load func() ([]byte, error)) (*wasi.Module, func(), error) {
-	if mod, release := cache.acquire(key); mod != nil {
-		return mod, release, nil
+	for {
+		cache.mu.Lock()
+		if e, ok := cache.entries[key]; ok {
+			mod, release := cache.leaseLocked(e)
+			cache.mu.Unlock()
+			return mod, release, nil
+		}
+		if cache.closed {
+			cache.mu.Unlock()
+			return nil, nil, errors.New("module cache is closed")
+		}
+		if done, ok := cache.pending[key]; ok {
+			cache.mu.Unlock()
+			select {
+			case <-done:
+				continue // compiled (or failed): look again, and compile ourselves if it is still missing.
+			case <-ctx.Done():
+				return nil, nil, context.Cause(ctx)
+			}
+		}
+		done := make(chan struct{})
+		cache.pending[key] = done
+		cache.mu.Unlock()
+
+		defer func() {
+			cache.mu.Lock()
+			delete(cache.pending, key)
+			compilation := cache.compilationToCloseLocked()
+			cache.mu.Unlock()
+			close(done)
+			if compilation != nil {
+				_ = compilation.Close(context.Background())
+			}
+		}()
+
+		return cache.compile(ctx, key, attrs, load)
 	}
+}
 
-	// ponytail: per-key locks are never removed; one small mutex per distinct key ever requested.
-	mutex, _ := cache.locks.LoadOrStore(key, new(sync.Mutex))
-	mutex.Lock()
-	defer mutex.Unlock()
-
-	if mod, release := cache.acquire(key); mod != nil {
-		return mod, release, nil
-	}
-
-	if cache.isClosed() {
-		return nil, nil, errors.New("module cache is closed")
-	}
-
+func (cache *ModuleCache) compile(ctx context.Context, key cacheKey, attrs ModuleAttrs, load func() ([]byte, error)) (*wasi.Module, func(), error) {
 	wasm, err := load()
 	if err != nil {
 		return nil, nil, err
+	}
+
+	// Count the module as a user of its compiled code before compiling: compiling may reuse code a sibling
+	// with the same wasm is closing, and the count is what keeps that sibling from deleting it (see closeEntry).
+	sha := internal.SHA256HexString(wasm)
+	if cache.compilation != nil {
+		cache.mu.Lock()
+		cache.live[sha]++
+		cache.mu.Unlock()
 	}
 
 	mod, err := wasi.Compile(ctx, wasi.CompileParams{
@@ -257,27 +317,19 @@ func (cache *ModuleCache) getOrCompile(ctx context.Context, key cacheKey, attrs 
 		HostFunctionMap:  attrs.HostFunctionMap,
 	})
 	if err != nil {
+		if cache.compilation != nil {
+			cache.mu.Lock()
+			_ = cache.unshareLocked(ctx, sha, nil)
+			cache.mu.Unlock()
+		}
 		return nil, nil, fmt.Errorf("failed to compile module: %w", err)
 	}
 
 	return cache.insert(ctx, key, &mod)
 }
 
-func (cache *ModuleCache) isClosed() bool {
-	cache.mu.Lock()
-	defer cache.mu.Unlock()
-	return cache.closed
-}
-
-// acquire returns the cached module for key with a lease, or nil if absent.
-func (cache *ModuleCache) acquire(key cacheKey) (*wasi.Module, func()) {
-	cache.mu.Lock()
-	defer cache.mu.Unlock()
-
-	e, ok := cache.entries[key]
-	if !ok {
-		return nil, nil
-	}
+// leaseLocked hands out a lease on e. cache.mu must be held.
+func (cache *ModuleCache) leaseLocked(e *entry) (*wasi.Module, func()) {
 	e.refs++
 	e.lastUsed = time.Now()
 	cache.lru.MoveToFront(e.elem)
@@ -288,7 +340,7 @@ func (cache *ModuleCache) insert(ctx context.Context, key cacheKey, mod *wasi.Mo
 	e := &entry{key: key, mod: mod, refs: 1, lastUsed: time.Now()}
 
 	cache.mu.Lock()
-	cache.live[mod.SHA256Checksum()]++
+	cache.open++
 	if cache.closed {
 		// Cache is shutting down: hand out the module but close it as soon as it is released.
 		e.evicted = true
@@ -362,6 +414,7 @@ func (cache *ModuleCache) releaser(e *entry) func() {
 		once.Do(func() {
 			cache.mu.Lock()
 			e.refs--
+			e.lastUsed = time.Now() // idle time starts when the module was last used, not when it was handed out
 			closeNow := e.evicted && e.refs == 0
 			cache.mu.Unlock()
 			if closeNow {
@@ -374,21 +427,40 @@ func (cache *ModuleCache) releaser(e *entry) func() {
 // closeEntry closes an evicted module that has no remaining leases.
 // Modules compiled from identical wasm share compiled code in the shared compilation cache,
 // so the compiled module is only closed once the last module sharing its content is closed.
+// The last entry closed after Close closes the shared compilation cache, once nothing of the entry uses it any more.
 func (cache *ModuleCache) closeEntry(ctx context.Context, e *entry) error {
-	sha := e.mod.SHA256Checksum()
+	var err error
+	if cache.compilation == nil {
+		err = e.mod.Close(ctx)
+	} else {
+		cache.mu.Lock()
+		err = cache.unshareLocked(ctx, e.mod.SHA256Checksum(), e.mod.CompiledModule)
+		cache.mu.Unlock()
+		err = xerr.Join(err, e.mod.Runtime.Close(ctx))
+	}
 
 	cache.mu.Lock()
-	cache.live[sha]--
-	last := cache.live[sha] == 0
-	if last {
-		delete(cache.live, sha)
-	}
+	cache.open--
+	compilation := cache.compilationToCloseLocked()
 	cache.mu.Unlock()
-
-	if last || cache.compilation == nil {
-		return e.mod.Close(ctx)
+	if compilation != nil {
+		err = xerr.Join(err, compilation.Close(ctx))
 	}
-	return e.mod.Runtime.Close(ctx)
+	return err
+}
+
+// unshareLocked drops one user of the compiled code for sha and deletes it from the shared engine with the last one.
+// It runs under cache.mu so that a concurrent compile of the same wasm (counted in compile) either keeps the code
+// alive or starts after it is gone, never compiling against code that is deleted under it.
+func (cache *ModuleCache) unshareLocked(ctx context.Context, sha string, compiled wazero.CompiledModule) error {
+	if cache.live[sha]--; cache.live[sha] > 0 {
+		return nil
+	}
+	delete(cache.live, sha)
+	if compiled == nil {
+		return nil
+	}
+	return compiled.Close(ctx)
 }
 
 func (cache *ModuleCache) fsPath(uri string) string {
@@ -437,10 +509,20 @@ func isGzip(data []byte) bool {
 	return len(data) >= 2 && data[0] == 0x1f && data[1] == 0x8b
 }
 
+// maxWasmSize bounds decompressed modules so a small gzip bomb cannot exhaust memory. A var for tests.
+var maxWasmSize = 512 << 20
+
 func gunzip(data []byte) ([]byte, error) {
 	gr, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create gzip reader: %w", err)
 	}
-	return io.ReadAll(gr)
+	wasm, err := io.ReadAll(io.LimitReader(gr, int64(maxWasmSize)+1))
+	if err != nil {
+		return nil, fmt.Errorf("failed to gunzip module: %w", err)
+	}
+	if len(wasm) > maxWasmSize {
+		return nil, fmt.Errorf("decompressed module exceeds the %d MiB limit", maxWasmSize>>20)
+	}
+	return wasm, nil
 }

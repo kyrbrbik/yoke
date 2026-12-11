@@ -2,6 +2,7 @@ package cmp
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -72,17 +74,78 @@ func (r *chunkReader) WriteTo(w io.Writer) (total int64, err error) {
 	}
 }
 
+// spoolMemoryLimit is how much of the compressed repository a spool buffers in memory before spilling to disk.
+// A var for tests.
+var spoolMemoryLimit int64 = 8 << 20
+
+// spool keeps a copy of the compressed repository stream, in memory up to spoolMemoryLimit and in a temp file past it.
+type spool struct {
+	buf  bytes.Buffer
+	file *os.File
+}
+
+func (s *spool) Write(p []byte) (int, error) {
+	if s.file == nil && int64(s.buf.Len()+len(p)) > spoolMemoryLimit {
+		f, err := os.CreateTemp("", "yokecd-repo-*.tgz")
+		if err != nil {
+			return 0, err
+		}
+		s.file = f
+		if _, err := s.buf.WriteTo(f); err != nil {
+			return 0, err
+		}
+		s.buf = bytes.Buffer{} // release the memory
+	}
+	if s.file != nil {
+		return s.file.Write(p)
+	}
+	return s.buf.Write(p)
+}
+
+// Reader returns everything written so far, from the start.
+func (s *spool) Reader() (io.Reader, error) {
+	if s.file == nil {
+		return bytes.NewReader(s.buf.Bytes()), nil
+	}
+	if _, err := s.file.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	return s.file, nil
+}
+
+// Close releases the buffer and removes the spilled temp file, if any. It is safe to call more than once.
+func (s *spool) Close() error {
+	s.buf = bytes.Buffer{}
+	if s.file == nil {
+		return nil
+	}
+	f := s.file
+	s.file = nil
+	return errors.Join(f.Close(), os.Remove(f.Name()))
+}
+
 // repoStream is the tgz stream of the repository following the metadata message.
 // Every byte read is hashed so the checksum can be checked once the stream is drained.
 type repoStream struct {
 	io.Reader
 	chunks *chunkReader
 	hash   hash.Hash
+	sink   io.Writer // hash, plus the spool while spooling
 }
 
 func newRepoStream(stream grpc.ServerStream) *repoStream {
-	chunks, h := &chunkReader{stream: stream}, sha256.New()
-	return &repoStream{Reader: io.TeeReader(chunks, h), chunks: chunks, hash: h}
+	r := &repoStream{chunks: &chunkReader{stream: stream}, hash: sha256.New()}
+	r.spoolTo(nil)
+	return r
+}
+
+// spoolTo copies every byte received from now on to w as well (nil stops spooling).
+func (r *repoStream) spoolTo(w io.Writer) {
+	r.sink = r.hash
+	if w != nil {
+		r.sink = io.MultiWriter(r.hash, w)
+	}
+	r.Reader = io.TeeReader(r.chunks, r.sink)
 }
 
 // drain consumes the rest of the stream. It must run before any streaming RPC returns:
@@ -90,7 +153,7 @@ func newRepoStream(stream grpc.ServerStream) *repoStream {
 // stalls it on HTTP/2 flow control (or makes it fail with EOF).
 func (r *repoStream) drain() error {
 	// Equivalent to io.Copy(io.Discard, r.Reader) but hashes whole chunks without copying them.
-	_, err := r.chunks.WriteTo(r.hash)
+	_, err := r.chunks.WriteTo(r.sink)
 	return err
 }
 
@@ -124,22 +187,24 @@ func tarName(name string) string {
 
 // scanFiles reads the wanted files (repository-relative path -> size limit) out of a tgz stream into memory
 // without touching disk. It stops reading as soon as all files are found; the caller drains the rest.
-func scanFiles(r io.Reader, wanted map[string]int64) (map[string][]byte, error) {
+// Files reached through a symlink are not found: sawSymlink reports whether the stream had any.
+func scanFiles(r io.Reader, wanted map[string]int64) (files map[string][]byte, sawSymlink bool, err error) {
 	gz, err := gzip.NewReader(r)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read repository gzip stream: %w", err)
+		return nil, false, fmt.Errorf("failed to read repository gzip stream: %w", err)
 	}
 	tr := tar.NewReader(gz)
 
-	files := make(map[string][]byte, len(wanted))
+	files = make(map[string][]byte, len(wanted))
 	for len(files) < len(wanted) {
 		header, err := tr.Next()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			return nil, fmt.Errorf("failed to read repository tar stream: %w", err)
+			return nil, sawSymlink, fmt.Errorf("failed to read repository tar stream: %w", err)
 		}
+		sawSymlink = sawSymlink || header.Typeflag == tar.TypeSymlink
 		if header.Typeflag != tar.TypeReg {
 			continue
 		}
@@ -149,19 +214,32 @@ func scanFiles(r io.Reader, wanted map[string]int64) (map[string][]byte, error) 
 			continue
 		}
 		if header.Size > limit {
-			return nil, fmt.Errorf("file %q exceeds the %d MiB limit", name, limit>>20)
+			return nil, sawSymlink, fmt.Errorf("file %q exceeds the %d MiB limit", name, limit>>20)
 		}
 		data, err := io.ReadAll(io.LimitReader(tr, limit))
 		if err != nil {
-			return nil, fmt.Errorf("failed to read %q from repository stream: %w", name, err)
+			return nil, sawSymlink, fmt.Errorf("failed to read %q from repository stream: %w", name, err)
 		}
 		files[name] = data
 	}
-	return files, nil
+	return files, sawSymlink, nil
+}
+
+// extract untars the tgz stream into a new temp dir. The caller removes it.
+func extract(r io.Reader) (string, error) {
+	dir, err := os.MkdirTemp("", "yokecd-repo-*")
+	if err != nil {
+		return "", err
+	}
+	if err := untar(r, dir); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", err
+	}
+	return dir, nil
 }
 
 // untar extracts a tgz stream into dst. All writes go through os.Root so entries cannot escape dst.
-// ponytail: symlinks are skipped; add them (with target validation) if build-mode apps need them.
+// Symlinks are kept, but every one must resolve inside dst: go build follows them without os.Root.
 func untar(r io.Reader, dst string) error {
 	root, err := os.OpenRoot(dst)
 	if err != nil {
@@ -175,10 +253,11 @@ func untar(r io.Reader, dst string) error {
 	}
 	tr := tar.NewReader(gz)
 
+	var links []string
 	for {
 		header, err := tr.Next()
 		if err == io.EOF {
-			return nil
+			return checkLinks(root, links)
 		}
 		if err != nil {
 			return fmt.Errorf("failed to read repository tar stream: %w", err)
@@ -209,6 +288,29 @@ func untar(r io.Reader, dst string) error {
 			if err != nil {
 				return fmt.Errorf("failed to write %q: %w", name, err)
 			}
+		case tar.TypeSymlink:
+			if path.IsAbs(header.Linkname) || !filepath.IsLocal(path.Join(path.Dir(name), header.Linkname)) {
+				return fmt.Errorf("illegal symlink %q -> %q: escapes the repository", name, header.Linkname)
+			}
+			if err := root.MkdirAll(path.Dir(name), 0o755); err != nil {
+				return err
+			}
+			if err := root.Symlink(header.Linkname, name); err != nil {
+				return err
+			}
+			links = append(links, name)
 		}
 	}
+}
+
+// checkLinks resolves every extracted symlink through os.Root, which fails on any escape. The lexical check in
+// untar is not enough on its own: a link can point through another link ("b/../x" where b -> ".").
+func checkLinks(root *os.Root, links []string) error {
+	for _, name := range links {
+		// ErrNotExist is a dangling link that stays inside root: harmless.
+		if _, err := root.Stat(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("illegal symlink %q: %w", name, err)
+		}
+	}
+	return nil
 }

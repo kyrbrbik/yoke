@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -169,6 +170,22 @@ var parseStagesCorpus = []string{
 	"",
 	"null",
 	`"string"`,
+	`{"kind":"a","x":"\ud800"}`,
+	`{"kind":"a","x":"\uD800"}`,
+	`{"kind":"a","x":"\ud83d\ude00"}`,
+	`{"kind":"0","0":100000000000001e3}`,
+	`{"kind":"a","x":"a\/b"}`,
+	"{\"kind\":\"a\",\"x\":\"a\x7fb\"}",
+	"{\"kind\":\"a\",\"x\":\"a\u0085b\"}",
+	"{\"kind\":\"a\",\"x\":\"a\u2028b\"}",
+	"{\"kind\":\"a\",\"x\":\"é\"}",
+	`[null]`,
+	`[{"kind":"a"},null]`,
+	`[[null]]`,
+	"- null",
+	"[]\n\t",
+	"{\"kind\":\"a\",\"x\"\r:[]}",
+	`{"kind":"a","` + strings.Repeat("k", 1100) + `":1}`,
 }
 
 func TestParseStagesJSONFastPathEquivalence(t *testing.T) {
@@ -184,11 +201,18 @@ func FuzzParseStagesEquivalence(f *testing.F) {
 		f.Add([]byte(input))
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
+		// Inputs the fast path declines run the YAML path on both sides, and that path alone is not deterministic:
+		// keys like 0 and "0" collide when converted to JSON and map order picks the winner.
+		if _, ok := parseStagesJSON(data); !ok {
+			t.Skip("not on the JSON fast path")
+		}
 		requireSameAsYAML(t, data)
 	})
 }
 
-// requireSameAsYAML asserts ParseStages matches the YAML-only implementation it replaces.
+// requireSameAsYAML asserts ParseStages matches the YAML-only implementation it replaces: the same result whenever
+// that accepts the input, and the same error when it rejects it, except for valid JSON the fast path accepts.
+// ponytail: exact error parity would mean copying YAML's bugs (keys over 1024 bytes, tabs, \/) into the fast path.
 func requireSameAsYAML(t *testing.T, data []byte) {
 	t.Helper()
 
@@ -202,7 +226,7 @@ func requireSameAsYAML(t *testing.T, data []byte) {
 		if err != nil {
 			return nil, err
 		}
-		return splitPreStages(stages), nil
+		return splitPreStages(stages)
 	}()
 
 	actual, actualErr := func() (stages Stages, err error) {
@@ -215,6 +239,9 @@ func requireSameAsYAML(t *testing.T, data []byte) {
 	}()
 
 	if expectedErr != nil {
+		if _, fast := parseStagesJSON(data); fast {
+			return // valid JSON the YAML path rejects: the fast path may accept it, or fail on something else first.
+		}
 		require.EqualError(t, actualErr, expectedErr.Error())
 		return
 	}

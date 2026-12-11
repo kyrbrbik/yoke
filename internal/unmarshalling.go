@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strconv"
 	"unicode/utf8"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -47,16 +48,20 @@ func ParseStages(data []byte) (Stages, error) {
 			return nil, err
 		}
 	}
-	return splitPreStages(stages), nil
+	return splitPreStages(stages)
 }
 
 // splitPreStages moves Namespaces and CRDs of each stage into a stage of their own that precedes it.
-func splitPreStages(stages Stages) Stages {
+func splitPreStages(stages Stages) (Stages, error) {
 	var withPreStages []Stage
 	for _, stage := range stages {
 		var preStage Stage
 		var regular Stage
 		for _, resource := range stage {
+			if resource == nil {
+				// An error rather than skipping: silently dropping it could make ArgoCD prune the resource.
+				return nil, fmt.Errorf("input must not contain null resources")
+			}
 			if gk := resource.GroupVersionKind().GroupKind().String(); gk == gkNamespace || gk == gkCRD {
 				preStage = append(preStage, resource)
 			} else {
@@ -70,7 +75,7 @@ func splitPreStages(stages Stages) Stages {
 			withPreStages = append(withPreStages, regular)
 		}
 	}
-	return Stages(withPreStages)
+	return Stages(withPreStages), nil
 }
 
 // parseStagesJSON is a fast path for flights emitting JSON: it avoids converting the document through
@@ -80,6 +85,11 @@ func parseStagesJSON(data []byte) (stages Stages, ok bool) {
 	// No leading whitespace trimming: YAML rejects some whitespace (tabs) that JSON accepts.
 	// YAML also rejects invalid UTF-8 that JSON silently replaces.
 	if len(data) == 0 || (data[0] != '{' && data[0] != '[') || !utf8.Valid(data) {
+		return nil, false
+	}
+	// JSON replaces a lone surrogate escape (\ud800) with U+FFFD where YAML rejects it. Any surrogate escape,
+	// even a valid pair, takes the YAML path: rare, and exact equivalence is cheaper than pairing them up here.
+	if yamlSensitive(data) {
 		return nil, false
 	}
 
@@ -130,10 +140,39 @@ func normalizeYAMLNumbers(value any) any {
 		}
 	case float64:
 		if value == math.Trunc(value) && value >= math.MinInt64 && value < math.MaxInt64 {
-			return int64(value)
+			// Like the YAML path: via the shortest decimal form, not the exact binary value
+			// (1.00000000000001e17 is 100000000000001000 there, not 100000000000000992).
+			if i, err := strconv.ParseInt(strconv.FormatFloat(value, 'f', -1, 64), 10, 64); err == nil {
+				return i
+			}
 		}
 	}
 	return value
+}
+
+// yamlSensitive reports input whose values encoding/json would read differently from the YAML path, so it must take
+// the YAML path. The contract: where both paths accept an input, the result is identical. The fast path may accept
+// valid JSON the YAML path rejects (keys over 1024 bytes, \/, tabs, a line break before ':'), which is a fix, not a change.
+//   - surrogate escapes: JSON turns a lone one (\ud800) into U+FFFD, silently altering data (valid pairs bail out too, cheaply).
+//   - raw NEL, LS and PS (U+0085, U+2028, U+2029) are YAML line breaks, folded inside strings; other C1 controls,
+//     BOM and U+FFFE/F bail out too rather than relying on how YAML treats them.
+func yamlSensitive(data []byte) bool {
+	if bytes.Contains(data, []byte(`\ud`)) || bytes.Contains(data, []byte(`\uD`)) {
+		return true
+	}
+	for i := 0; i < len(data); {
+		if data[i] < 0x80 {
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(data[i:])
+		switch {
+		case r >= 0x80 && r <= 0x9f, r == 0x2028, r == 0x2029, r == 0xfeff, r == 0xfffe, r == 0xffff:
+			return true
+		}
+		i += size
+	}
+	return false
 }
 
 func parseStagesYAML(data []byte) (Stages, error) {

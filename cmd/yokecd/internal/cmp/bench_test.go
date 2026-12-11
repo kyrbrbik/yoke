@@ -160,7 +160,7 @@ func BenchmarkReceiveRepo(b *testing.B) {
 		{
 			Name: "scan-in-memory",
 			Receive: func(repo *repoStream) error {
-				files, err := scanFiles(repo, map[string]int64{last: maxInputFileSize})
+				files, _, err := scanFiles(repo, map[string]int64{last: maxInputFileSize})
 				if err == nil && len(files) != 1 {
 					err = fmt.Errorf("expected to find %q", last)
 				}
