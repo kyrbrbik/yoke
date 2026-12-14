@@ -35,11 +35,14 @@ type Config struct {
 	CacheFS                string
 	ModuleAllowList        internal.Globs
 	ModuleVerificationKeys xcrypto.PublicKeySet
+	CacheLimits            cache.Limits
 }
 
 func ConfigFromEnv() (cfg Config) {
 	conf.Environ.Var(&cfg.CacheFS, "YOKECD_CACHE_FS", conf.Default(os.TempDir()))
 	conf.Environ.Var(&cfg.ModuleAllowList, "MODULE_ALLOW_LIST")
+	conf.Environ.Var(&cfg.CacheLimits.MaxEntries, "YOKECD_CACHE_MAX_MODULES", conf.Default(8))
+	conf.Environ.Var(&cfg.CacheLimits.TTL, "YOKECD_CACHE_TTL")
 
 	var verificationKeyPath string
 	conf.Environ.Var(&verificationKeyPath, "MODULE_VERIFICATION_KEYS_PATH")
@@ -72,6 +75,8 @@ func Run(ctx context.Context, cfg Config) (err error) {
 	logger.Info(
 		"debug config",
 		"cacheFS", cfg.CacheFS,
+		"cacheMaxModules", cfg.CacheLimits.MaxEntries,
+		"cacheTTL", cfg.CacheLimits.TTL.String(),
 		"addr", addr,
 	)
 
@@ -94,7 +99,7 @@ func Run(ctx context.Context, cfg Config) (err error) {
 		return fmt.Errorf("failed to create kubernetes client: %w", err)
 	}
 
-	mods := cache.NewModuleCache(cfg.CacheFS, cfg.ModuleAllowList, cfg.ModuleVerificationKeys)
+	mods := cache.NewModuleCache(cfg.CacheFS, cfg.ModuleAllowList, cfg.ModuleVerificationKeys, cfg.CacheLimits)
 
 	svr := http.Server{
 		Addr:    addr,

@@ -192,7 +192,7 @@ const (
 	mibPages = 16
 )
 
-func Compile(ctx context.Context, params CompileParams) (Module, error) {
+func Compile(ctx context.Context, params CompileParams) (_ Module, err error) {
 	defer internal.DebugTimer(ctx, "wasm compile")()
 
 	cfg := wazero.
@@ -203,8 +203,9 @@ func Compile(ctx context.Context, params CompileParams) (Module, error) {
 		cfg = cfg.WithMemoryLimitPages(min(mibPages*params.MaxMemoryMib, maxPages))
 	}
 
+	var cache wazero.CompilationCache
 	if params.CacheDir != "" {
-		cache, err := wazero.NewCompilationCacheWithDir(params.CacheDir)
+		cache, err = wazero.NewCompilationCacheWithDir(params.CacheDir)
 		if err != nil {
 			return Module{}, fmt.Errorf("failed to instantiate compilation cache: %w", err)
 		}
@@ -212,6 +213,15 @@ func Compile(ctx context.Context, params CompileParams) (Module, error) {
 	}
 
 	runtime := wazero.NewRuntimeWithConfig(ctx, cfg)
+	defer func() {
+		if err == nil {
+			return
+		}
+		_ = runtime.Close(ctx)
+		if cache != nil {
+			_ = cache.Close(ctx)
+		}
+	}()
 
 	hostModule := runtime.NewHostModuleBuilder("host")
 
