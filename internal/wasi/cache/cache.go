@@ -78,6 +78,15 @@ func (cache *ModuleCache) FromSource(ctx context.Context, wasm []byte, attrs Mod
 	mod.mutex.Lock()
 	defer mod.mutex.Unlock()
 
+	// The yokecd plugin sends repo-local and build:true flights gzipped. The key stays the
+	// sha1 of the bytes as given, so cache hits skip the decompression.
+	if bytes.HasPrefix(wasm, []byte{0x1f, 0x8b}) {
+		var err error
+		if wasm, err = gunzip(wasm); err != nil {
+			return nil, err
+		}
+	}
+
 	instance, err := wasi.Compile(ctx, wasi.CompileParams{
 		Wasm:            wasm,
 		CacheDir:        cache.fsRoot,
@@ -209,6 +218,15 @@ func (cache ModuleCache) toDisk(url string, wasm []byte) error {
 		return fmt.Errorf("failed to write gzip wasm to cache: %w", err)
 	}
 	return nil
+}
+
+func gunzip(data []byte) ([]byte, error) {
+	gr, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create gzip reader: %w", err)
+	}
+	defer gr.Close()
+	return internal.ReadAllWasm(gr)
 }
 
 func (cache ModuleCache) pullFromCache(key string, attrs ModuleAttrs) *wasi.Module {

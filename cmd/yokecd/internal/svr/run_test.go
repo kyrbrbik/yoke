@@ -2,6 +2,7 @@ package svr
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -132,6 +133,47 @@ func TestPluginServer(t *testing.T) {
 	require.Len(t, logs, 3)
 	require.True(t, logs[0].Elapsed.Duration > logs[1].Elapsed.Duration, "expected compile time to be greater than cache time")
 	require.Equal(t, 403, logs[2].Code)
+}
+
+// The yokecd plugin gzips repo-local and build:true flights before sending them as Source.
+func TestPluginServerGzippedSource(t *testing.T) {
+	require.NoError(t, x.X("go build -o ./test_output/echo.wasm ../testing/mods/echo", x.Env("GOOS=wasip1", "GOARCH=wasm")))
+
+	wasm, err := os.ReadFile("./test_output/echo.wasm")
+	require.NoError(t, err)
+
+	svr := httptest.NewServer(Handler(cache.NewModuleCache(t.TempDir(), nil, nil), slog.New(slog.DiscardHandler), nil))
+	defer svr.Close()
+
+	post := func(data []byte) (int, string) {
+		var source bytes.Buffer
+		gw := gzip.NewWriter(&source)
+		_, err := gw.Write(data)
+		require.NoError(t, err)
+		require.NoError(t, gw.Close())
+
+		body, err := json.Marshal(ExecuteReq{Source: source.Bytes(), Release: "foo", Namespace: "bar", Input: "hello"})
+		require.NoError(t, err)
+
+		resp, err := http.Post(svr.URL+"/exec", "application/json", bytes.NewReader(body))
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		out, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		return resp.StatusCode, string(out)
+	}
+
+	code, out := post(wasm)
+	require.Equal(t, http.StatusOK, code, out)
+	require.Contains(t, out, `"input":"hello"`)
+
+	defer func(limit int) { internal.MaxWasmSize = limit }(internal.MaxWasmSize)
+	internal.MaxWasmSize = 1 << 10
+
+	code, out = post(make([]byte, 1<<20)) // inflates past the lowered limit, like a gzip bomb
+	require.Equal(t, http.StatusInternalServerError, code)
+	require.Contains(t, out, "exceeds")
 }
 
 func TestPluginServerLookup(t *testing.T) {
